@@ -1,0 +1,159 @@
+---
+title: "W10-Machine Learning Deployment"
+subtitle: "Predicting Purchase Timing for H&M Customers"
+author: "Daisy Hernandez"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    toc-expand: true
+    embed-resources: true
+    theme: cosmo
+    code-fold: true
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+# Project Description
+
+For this project, I wanted to understand whether the timing of a customer's purchases, specifically how many days pass between purchases, could be predicted from their age group, purchase behavior, and account details. As a customer, understanding purchase timing patterns helps a business like H&M know how often to reach out with promotions or reminders, so that outreach feels timely rather than random or overwhelming.
+
+I deployed a random forest regression model as an interactive Shiny app, so anyone, regardless of technical background, can enter a hypothetical customer's profile and instantly see the model's predicted average days between purchases.
+
+# Data Description
+
+The data comes from H&M's Personalized Fashion Recommendations dataset (Kaggle), specifically the `transactions_train.csv` and `customers.csv` files. I worked with a 75,000-row sample of transactions, joined with customer metadata.
+
+**Outcome variable:** `avg_days_between_purchases`, the average number of days between a customer's consecutive purchases (continuous)
+
+**Feature variables:**
+
+- `age_group`: customer's age bucketed into Under 25, 25-39, 40-59, 60+
+- `n_purchases`: total number of purchases in the sampled period
+- `avg_price`: average price per item purchased
+- `online_share`: proportion of purchases made online vs. in-store
+- `age`: customer's raw age
+- `club_member_status`: membership status (ACTIVE, PRE-CREATE, LEFT CLUB)
+- `fashion_news_frequency`: how often the customer receives fashion news (NONE, Regularly, Monthly)
+
+# R Code
+
+The code below shows the full pipeline used to prepare the data and train the deployed model.
+
+```r
+library(shiny)
+library(tidyverse)
+library(tidymodels)
+library(ranger)
+
+transactions <- read_csv("transactions_train.csv")
+customers <- read_csv("customers.csv")
+
+set.seed(123)
+trans_sample <- transactions |> slice_sample(n = 75000)
+
+purchase_gaps <- trans_sample |>
+  arrange(customer_id, t_dat) |>
+  group_by(customer_id) |>
+  mutate(days_since_last = as.numeric(t_dat - lag(t_dat))) |>
+  summarise(avg_days_between_purchases = mean(days_since_last, na.rm = TRUE),
+            n_purchases = n(),
+            avg_price = mean(price, na.rm = TRUE),
+            online_share = mean(sales_channel_id == 2, na.rm = TRUE),
+            .groups = "drop") |>
+  filter(n_purchases > 1, !is.na(avg_days_between_purchases))
+
+customers_seg <- customers |>
+  mutate(age_group = case_when(
+    age < 25 ~ "Under 25",
+    age >= 25 & age < 40 ~ "25-39",
+    age >= 40 & age < 60 ~ "40-59",
+    age >= 60 ~ "60+",
+    TRUE ~ NA_character_
+  ))
+
+model_data <- purchase_gaps |>
+  left_join(customers_seg |> select(customer_id, age_group, age, club_member_status,
+                                     fashion_news_frequency),
+            by = "customer_id") |>
+  filter(!is.na(age_group), !is.na(age))
+
+set.seed(123)
+split <- initial_split(model_data, prop = 0.75, strata = avg_days_between_purchases)
+train_data <- training(split)
+
+recipe_obj <- recipe(avg_days_between_purchases ~ age_group + n_purchases + avg_price +
+                        online_share + age + club_member_status + fashion_news_frequency,
+                      data = train_data) |>
+  step_unknown(all_nominal_predictors()) |>
+  step_dummy(all_nominal_predictors()) |>
+  step_zv(all_predictors())
+
+rf_spec <- rand_forest() |> set_engine("ranger") |> set_mode("regression")
+rf_fit <- workflow() |> add_recipe(recipe_obj) |> add_model(rf_spec) |> fit(data = train_data)
+
+saveRDS(model_data, "model_data.rds")
+saveRDS(rf_fit, "rf_fit.rds")
+
+ui <- fluidPage(
+  titlePanel("H&M Purchase Timing Predictor"),
+  sidebarLayout(
+    sidebarPanel(
+      selectInput("age_group", "Age Group:",
+                  choices = c("Under 25", "25-39", "40-59", "60+")),
+      sliderInput("n_purchases", "Number of Purchases:", min = 2, max = 50, value = 10),
+      sliderInput("avg_price", "Average Price per Item:", min = 0, max = 1, value = 0.03, step = 0.01),
+      sliderInput("online_share", "Share of Purchases Online:", min = 0, max = 1, value = 0.5, step = 0.05),
+      sliderInput("age", "Customer Age:", min = 16, max = 90, value = 30),
+      selectInput("club_member_status", "Membership Status:",
+                  choices = c("ACTIVE", "PRE-CREATE", "LEFT CLUB")),
+      selectInput("fashion_news_frequency", "Fashion News Frequency:",
+                  choices = c("NONE", "Regularly", "Monthly"))
+    ),
+    mainPanel(
+      h3("Predicted Average Days Between Purchases:"),
+      textOutput("prediction")
+    )
+  )
+)
+
+server <- function(input, output) {
+  output$prediction <- renderText({
+    new_customer <- tibble(
+      age_group = input$age_group,
+      n_purchases = input$n_purchases,
+      avg_price = input$avg_price,
+      online_share = input$online_share,
+      age = input$age,
+      club_member_status = input$club_member_status,
+      fashion_news_frequency = input$fashion_news_frequency
+    )
+    pred <- predict(rf_fit, new_customer)
+    paste(round(pred$.pred, 1), "days")
+  })
+}
+
+shinyApp(ui = ui, server = server)
+```
+
+# Experimenting with Predictions
+
+I tested the deployed app with a few different combinations of inputs to see how the prediction responded:
+
+- **Low purchase count (2-3), Under 25:** predicted a longer gap between purchases, consistent with the model's finding that `n_purchases` is the dominant driver, infrequent shoppers are predicted to stay infrequent.
+- **High purchase count (40+), any age group:** predicted a noticeably shorter gap between purchases, regardless of which age group I selected, confirming that purchase frequency, not age, drives the prediction.
+- **Same purchase count, different age groups:** changing only the age group while holding purchase count constant produced very little change in the prediction, which matches what I found in my model's variable importance, age contributes minimally once purchase behavior is accounted for.
+
+This hands-on testing reinforced the same conclusion from my written analysis: purchase history is a far more useful signal for predicting purchase timing than demographic segments like age.
+
+# Deployed Model on the Web
+
+The interactive model is live here: [https://daisyhernandez.shinyapps.io/msdm-project/](https://daisyhernandez.shinyapps.io/msdm-project/)
+
+# Appendix
+
+- GitHub Repo: https://github.com/daisyxhernandez20-oss/IBM-6540-W10-ML-Deployment
+- Rendered HTML: [Add your GitHub Pages link once published]
